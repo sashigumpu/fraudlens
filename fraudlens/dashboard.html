@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FraudLens — live monitoring</title>
+<style>
+  :root { --bg:#0f1218; --panel:#171b23; --line:#262c38; --ink:#e7e9ee; --muted:#8b93a5; --red:#ef5b5b; --amber:#e9a23b; --green:#3fb68b; --blue:#5b8def; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:14px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif; }
+  header { display:flex; align-items:center; gap:16px; padding:16px 24px; border-bottom:1px solid var(--line); }
+  header h1 { font-size:18px; margin:0; } .live { color:var(--green); font-size:12px; } .live::before { content:"● "; }
+  header .meta { margin-left:auto; color:var(--muted); font-size:13px; }
+  main { padding:20px 24px; display:grid; gap:16px; grid-template-columns: repeat(12, 1fr); max-width:1400px; margin:0 auto; }
+  .panel { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:14px 16px; }
+  .kpi { grid-column: span 2; } .kpi .v { font-size:26px; font-weight:600; margin-top:2px; font-variant-numeric: tabular-nums; } .kpi .l { color:var(--muted); font-size:12px; text-transform:uppercase; letter-spacing:.05em; }
+  .wide { grid-column: span 8; } .side { grid-column: span 4; } .full { grid-column: span 12; }
+  @media (max-width: 1000px) { .kpi { grid-column: span 6; } .wide, .side { grid-column: span 12; } }
+  h2 { font-size:12px; text-transform:uppercase; letter-spacing:.06em; color:var(--muted); margin:0 0 10px; font-weight:600; }
+  table { width:100%; border-collapse:collapse; font-size:13px; } th { text-align:left; color:var(--muted); font-weight:500; padding:6px 8px; border-bottom:1px solid var(--line); }
+  td { padding:7px 8px; border-bottom:1px solid var(--line); vertical-align:top; font-variant-numeric: tabular-nums; }
+  .tag { display:inline-block; padding:1px 7px; border-radius:99px; font-size:11px; border:1px solid var(--line); margin:1px 3px 1px 0; color:var(--muted); }
+  .tp { color:var(--red); border-color:var(--red); } .fp { color:var(--amber); border-color:var(--amber); }
+  .score { font-weight:600; } .ok { color:var(--green); } .warn { color:var(--amber); } .bad { color:var(--red); }
+  svg.chart { width:100%; height:240px; display:block; }
+  .legend { font-size:12px; color:var(--muted); margin-top:6px; } .legend span { margin-right:14px; } .legend i { display:inline-block; width:10px; height:3px; margin-right:5px; vertical-align:middle; }
+</style>
+</head>
+<body>
+<header><h1>FraudLens</h1><span class="live">live</span><span class="meta" id="model">—</span></header>
+<main>
+  <div class="panel kpi"><div class="l">Transactions</div><div class="v" id="k-n">0</div></div>
+  <div class="panel kpi"><div class="l">Alerts</div><div class="v" id="k-alerts">0</div></div>
+  <div class="panel kpi"><div class="l">Alert precision</div><div class="v" id="k-prec">—</div></div>
+  <div class="panel kpi"><div class="l">Fraud caught</div><div class="v" id="k-rec">—</div></div>
+  <div class="panel kpi"><div class="l">Fraud ₹ caught</div><div class="v" id="k-amt">—</div></div>
+  <div class="panel kpi"><div class="l">Latency p95</div><div class="v" id="k-lat">—</div></div>
+
+  <div class="panel wide"><h2>Volume &amp; alerts per hour</h2><svg class="chart" id="timeline" viewBox="0 0 800 240" preserveAspectRatio="none"></svg><div class="legend"><span><i style="background:#5b8def"></i>transactions (left axis)</span><span><i style="background:#e9a23b"></i>alerts</span><span><i style="background:#ef5b5b"></i>actual fraud (right axis)</span></div></div>
+  <div class="panel side"><h2>Risk-score distribution (log scale)</h2><svg class="chart" id="hist" viewBox="0 0 400 240" preserveAspectRatio="none"></svg><div class="legend">score 0 → 1 · log scale · red = above alert threshold</div></div>
+
+  <div class="panel wide"><h2>Latest alerts</h2>
+    <table><thead><tr><th>Time</th><th>User</th><th>Amount</th><th>Score</th><th>Why</th><th>Outcome</th></tr></thead><tbody id="alerts"></tbody></table>
+  </div>
+  <div class="panel side"><h2>Feature drift vs. training (PSI)</h2>
+    <div id="drift-status" style="margin-bottom:8px;color:var(--muted)">collecting…</div>
+    <table><thead><tr><th>Feature</th><th>PSI</th><th>Status</th></tr></thead><tbody id="drift"></tbody></table>
+  </div>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;"}[c]));
+const fmt = (n) => n == null ? "—" : Number(n).toLocaleString("en-IN");
+const pct = (x) => x == null ? "—" : (100 * x).toFixed(1) + "%";
+// Dependency-free SVG charts (works offline / behind strict networks)
+function line(svgId, series, axes) {
+  const W = 800, H = 240, P = 28, svg = $(svgId);
+  const n = Math.max(...series.map(s => s.data.length), 1);
+  const max = { left: Math.max(1, ...series.filter(s => s.axis === "left").flatMap(s => s.data)),
+                right: Math.max(1, ...series.filter(s => s.axis === "right").flatMap(s => s.data)) };
+  const x = i => P + (W - 2 * P) * (n === 1 ? 0.5 : i / (n - 1));
+  const y = (v, a) => H - P - (H - 2 * P) * v / max[a];
+  let out = "";
+  for (let g = 0; g <= 4; g++) { const yy = P + (H - 2 * P) * g / 4; out += `<line x1="${P}" x2="${W - P}" y1="${yy}" y2="${yy}" stroke="#262c38"/>`; }
+  out += `<text x="2" y="${P}" fill="#8b93a5" font-size="11">${Math.round(max.left)}</text><text x="${W - P + 4}" y="${P}" fill="#8b93a5" font-size="11">${Math.round(max.right)}</text>`;
+  for (const s of series) {
+    const pts = s.data.map((v, i) => `${x(i).toFixed(1)},${y(v, s.axis).toFixed(1)}`).join(" ");
+    out += `<polyline fill="none" stroke="${s.color}" stroke-width="2" ${s.dash ? 'stroke-dasharray="5 4"' : ""} points="${pts}"/>`;
+  }
+  const step = Math.max(1, Math.ceil(n / 8));
+  axes.forEach((lab, i) => { if (i % step === 0) out += `<text x="${x(i)}" y="${H - 8}" fill="#8b93a5" font-size="11" text-anchor="middle">${lab}</text>`; });
+  svg.innerHTML = out;
+}
+let THRESHOLD = 0.5;
+function bars(svgId, counts) {
+  const W = 400, H = 240, P = 20, svg = $(svgId), n = counts.length;
+  const logs = counts.map(c => c > 0 ? Math.log10(c + 1) : 0), max = Math.max(1, ...logs), bw = (W - 2 * P) / n;
+  let out = "";
+  logs.forEach((v, i) => { const h = (H - 2 * P) * v / max; const red = (i + 1) / n > THRESHOLD;
+    out += `<rect x="${P + i * bw + 1}" y="${H - P - h}" width="${bw - 2}" height="${h}" fill="${red ? "#ef5b5b" : "#5b8def"}" opacity=".85"><title>${(i / n).toFixed(2)}–${((i + 1) / n).toFixed(2)}: ${counts[i]}</title></rect>`; });
+  out += `<text x="${P}" y="${H - 4}" fill="#8b93a5" font-size="11">0</text><text x="${W - P}" y="${H - 4}" fill="#8b93a5" font-size="11" text-anchor="end">1</text>`;
+  svg.innerHTML = out;
+}
+
+async function get(path) { const r = await fetch(path); return r.json(); }
+async function refresh() {
+  try {
+    const [s, alerts] = await Promise.all([get("/api/stats"), get("/api/alerts?limit=12")]);
+    $("k-n").textContent = fmt(s.transactions); $("k-alerts").textContent = fmt(s.alerts);
+    $("k-prec").textContent = pct(s.precision); $("k-rec").textContent = pct(s.recall);
+    $("k-amt").textContent = s.fraud_amount ? pct(s.fraud_amount_caught / s.fraud_amount) : "—";
+    $("k-lat").textContent = s.latency_ms_p95 == null ? "—" : s.latency_ms_p95.toFixed(2) + " ms";
+    const labels = s.timeline.map(t => new Date(t.hour * 1000).toISOString().slice(5, 13).replace("T", " ") + "h");
+    line("timeline", [
+      { data: s.timeline.map(t => t.n), color: "#5b8def", axis: "left" },
+      { data: s.timeline.map(t => t.alerts), color: "#e9a23b", axis: "right" },
+      { data: s.timeline.map(t => t.frauds), color: "#ef5b5b", axis: "right", dash: true }], labels);
+    bars("hist", s.score_histogram);
+    $("alerts").innerHTML = alerts.map(a => `<tr><td>${new Date(a.ts * 1000).toISOString().slice(5, 16).replace("T", " ")}</td>
+      <td>${esc(a.user_id)}<br><span class="tag">${esc(a.category)}</span><span class="tag">${esc(a.city)}</span></td>
+      <td>₹${fmt(a.amount.toFixed(0))}</td><td class="score">${a.score.toFixed(3)}</td>
+      <td>${a.reasons.map(r => `<span class="tag">${esc(r)}</span>`).join("") || '<span class="tag">model pattern</span>'}</td>
+      <td>${a.is_fraud ? `<span class="tag tp">fraud · ${esc(a.scenario)}</span>` : '<span class="tag fp">false alarm</span>'}</td></tr>`).join("");
+  } catch (e) { console.warn(e); }
+}
+async function refreshSlow() {
+  try {
+    const [m, d] = await Promise.all([get("/api/model"), get("/api/drift")]);
+    THRESHOLD = m.threshold;
+    $("model").textContent = `model ${m.version} · ${m.kind} · PR-AUC ${m.metrics.pr_auc} · threshold ${m.threshold.toFixed(3)}`;
+    if (d.top_drifted) {
+      const cls = d.retrain_recommended ? "bad" : d.n_moderate ? "warn" : "ok";
+      $("drift-status").innerHTML = `<span class="${cls}">${d.retrain_recommended ? "Significant drift — retraining recommended" : d.n_moderate ? "Moderate drift" : "Stable"}</span> · score PSI ${d.score_psi ?? "—"} · n=${fmt(d.n_live)}`;
+      $("drift").innerHTML = d.top_drifted.map(x => `<tr><td>${esc(x.feature)}</td><td>${x.psi.toFixed(3)}</td><td class="${x.status === "stable" ? "ok" : x.status === "moderate" ? "warn" : "bad"}">${x.status}</td></tr>`).join("");
+    } else { $("drift-status").textContent = d.message || "collecting…"; }
+  } catch (e) { console.warn(e); }
+}
+refresh(); refreshSlow(); setInterval(refresh, 1500); setInterval(refreshSlow, 5000);
+</script>
+</body>
+</html>

@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fraudlens"
+version = "0.1.0"
+description = "Real-time fraud detection: streaming features, gradient-boosted scoring, model registry, drift and performance monitoring, live dashboard."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.24", "scikit-learn>=1.3", "joblib>=1.3"]
+
+[project.optional-dependencies]
+xgboost = ["xgboost>=2"]
+kafka = ["kafka-python>=2.0.2"]
+dev = ["pytest>=7", "ruff>=0.4"]
+
+[project.scripts]
+fraudlens = "fraudlens.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["fraudlens*"]
+
+[tool.setuptools.package-data]
+fraudlens = ["dashboard.html"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.ruff]
+line-length = 140
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+ignore = ["B905", "E731"]
